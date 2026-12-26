@@ -2,72 +2,208 @@ name: DART Monitor
 
 on:
   schedule:
-    # GitHub Actions는 UTC를 기준(KST -9시간)으로 합니다.
-    # 1. 월~금 오전 07:30, 07:40, 07:50 KST (UTC: 일~목 22:30, 22:40, 22:50)
     - cron: '30,40,50 22 * * 0-4'
-    # 2. 월~금 오전 08:00 ~ 08:50 KST (UTC: 일~목 23:00 ~ 23:50) - 10분 간격
     - cron: '*/10 23 * * 0-4'
-    # 3. 월~금 오전 09:00 ~ 오후 18:50 KST (UTC: 월~금 00:00 ~ 09:50) - 10분 간격
     - cron: '*/10 0-9 * * 1-5'
-    # 4. 월~금 오후 19:00 KST (UTC: 월~금 10:00)
     - cron: '0 10 * * 1-5'
   workflow_dispatch:
+    inputs:
+      test_failure:
+        description: 'Test failure notification only (no live monitoring or state write)'
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - main.py
+      - requirements.txt
+      - 'tests/**'
+      - '.github/workflows/dart_monitor.yml'
 
 permissions:
-  contents: write           # keepalive 액션도 쓰기 권한이 필요합니다
+  contents: read
 
 jobs:
   check-dart:
     runs-on: ubuntu-latest
-    
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: dart-state-writer
+      cancel-in-progress: false
     steps:
-      - name: Checkout repository
+      - name: Checkout repository (latest branch)
         uses: actions/checkout@v5
-
+        with:
+          ref: ${{ github.ref_name }}
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-
+          cache: pip
       - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Regression tests (mocked APIs)
+        run: python -m unittest discover -s tests -v
+      - name: Simulate a failure (manual test only)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.test_failure }}
         run: |
-          pip install -r requirements.txt
-
-      # (선택 사항) 공휴일 체크 로직을 Python 코드 내에 추가하거나
-      # 여기에 bash 스크립트로 공휴일 API를 호출하여 exit 하는 단계를 추가할 수 있습니다.
-      # 현재 설정만으로도 주말 및 업무 시간 외 실행은 차단됩니다.
-
+          echo 'DART_MONITOR_ERROR: TEST | DART 공시 목록 | CONNECT_TIMEOUT | 테스트 알림 (실제 장애 아님)'
+          exit 1
       - name: Run DART Monitor
+        id: monitor
+        if: ${{ github.event_name != 'push' && !inputs.test_failure }}
         env:
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python -u main.py
+      - name: Commit and push state changes
+        if: ${{ !cancelled() && (steps.monitor.outcome == 'success' || steps.monitor.outcome == 'failure') }}
         run: |
-          python main.py
-
-      - name: Commit and Push state changes
-        run: |
-          git config --global user.name "GitHub Action Bot"
-          git config --global user.email "action@github.com"
+          git config user.name "GitHub Action Bot"
+          git config user.email "action@github.com"
           git add data/latest_filings.json
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Update filing state" && git push)
-
-# [변경] 외부 액션 없이 자체적으로 60일 비활성화 방지 (순수 Git 명령어 사용)
+          if git diff --cached --quiet; then
+            echo "No state changes."
+            exit 0
+          fi
+          git commit -m "Update filing state"
+          for attempt in 1 2 3; do
+            if git push; then exit 0; fi
+            echo "State push attempt $attempt failed; syncing with remote."
+            if ! git pull --rebase; then
+              git rebase --abort || true
+              echo "::error::GIT_REBASE_FAILED: state persistence failed; inspect branch conflicts."
+              exit 1
+            fi
+            sleep "$((attempt * 2))"
+          done
+          echo "::error::GIT_PUSH_FAILED: state persistence failed after 3 attempts."
+          exit 1
       - name: Keepalive (Anti-disable)
+        if: ${{ steps.monitor.outcome == 'success' }}
         run: |
-          git config --global user.name "GitHub Action Bot"
-          git config --global user.email "action@github.com"
-          
-          # 마지막 커밋 날짜 확인
-          last_commit_date=$(git log -1 --format=%ct)
-          # 50일 전 날짜 (초 단위)
-          limit_date=$(date -d "50 days ago" +%s)
-          
-          # 마지막 커밋이 50일보다 오래되었으면 빈 커밋 생성
-          if [ $last_commit_date -lt $limit_date ]; then
+          git config user.name "GitHub Action Bot"
+          git config user.email "action@github.com"
+          if [ "$(git log -1 --format=%ct)" -lt "$(date -d '50 days ago' +%s)" ]; then
             git commit --allow-empty -m "Keepalive commit to prevent workflow disable"
             git push
           else
             echo "No keepalive needed yet."
           fi
+
+  notify-failure:
+    name: Send detailed failure notification
+    needs: check-dart
+    if: ${{ always() && (needs.check-dart.result == 'failure' || needs.check-dart.result == 'cancelled') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      DART_API_KEY: ${{ secrets.DART_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+    steps:
+      # 별도 잡에서 실행: 메인 잡의 checkout, Python/패키지 설치 실패도 확인 가능.
+      # 로그는 데이터로만 처리하며 실행하지 않는다.
+      - name: Read failed job logs and send Telegram alert
+        shell: python
+        run: |
+          import json, os, re, subprocess, time
+          from datetime import datetime, timedelta, timezone
+          from urllib.request import Request, urlopen
+          from urllib.parse import urlencode
+          from urllib.error import HTTPError
+
+          def redact(text):
+              for key in ("GH_TOKEN", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "DART_API_KEY", "OPENROUTER_API_KEY"):
+                  value = os.environ.get(key)
+                  if value:
+                      text = text.replace(value, "[REDACTED]")
+              text = re.sub(r"(?i)(crtfc_key|api_key|token|authorization)=([^&\s]+)", r"\1=[REDACTED]", text)
+              text = re.sub(r"bot\d+:[A-Za-z0-9_-]+", "bot[REDACTED]", text)
+              return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+          attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+          url = f'{os.environ["GITHUB_SERVER_URL"]}/{repo}/actions/runs/{run_id}'
+          def gh_api(path):
+              return subprocess.run(["gh", "api", path], capture_output=True,
+                                    text=True, timeout=35, check=True).stdout
+
+          stages, reasons, summaries = [], [], []
+          try:
+              result = json.loads(gh_api(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs"))
+              failed = [job for job in result.get("jobs", []) if job.get("conclusion") in {"failure", "cancelled", "timed_out"}]
+              for job in failed:
+                  stages.extend(step["name"] for step in job.get("steps", []) if step.get("conclusion") in {"failure", "cancelled", "timed_out"})
+                  for log_attempt in range(2):
+                      try:
+                          log = redact(gh_api(f"repos/{repo}/actions/jobs/{job['id']}/logs"))
+                          break
+                      except (subprocess.SubprocessError, OSError):
+                          if log_attempt == 1:
+                              raise
+                          time.sleep(5)
+                  for line in log.splitlines():
+                      if "DART_MONITOR_ERROR: " in line and not "echo " in line:
+                          reasons.append(line.split("DART_MONITOR_ERROR: ", 1)[1])
+                      elif "DART_MONITOR_SUMMARY: " in line:
+                          summaries.append(line.split("DART_MONITOR_SUMMARY: ", 1)[1])
+                      elif "##[error]" in line:
+                          item = line.split("##[error]", 1)[1].strip()
+                          if item and "Process completed with exit code" not in item:
+                              reasons.append(item)
+                      elif re.search(r"\b(?:fatal:|ERROR:|[A-Za-z]+(?:Error|Exception):|error: failed to push)", line):
+                          # Extract only actual diagnostic lines, never shell commands or secrets.
+                          item = re.sub(r"^\d{4}-\d{2}-\d{2}T\S+\s+", "", line).strip()
+                          if not item.startswith(("echo ", "Run ", "print(")):
+                              reasons.append(item)
+          except Exception as exc:
+              reasons.append("GitHub 로그 상세 조회 실패: " + type(exc).__name__)
+
+          stages = list(dict.fromkeys(stages))
+          reasons = list(dict.fromkeys(reasons))
+          if not reasons:
+              reasons = ["원인 상세 로그를 자동 추출하지 못했습니다. 아래 실행 로그를 확인하세요."]
+          now = datetime.now(timezone(timedelta(hours=9))).strftime("%Y-%m-%d %H:%M KST")
+          heading = f"🚨 DART Monitor 실행 실패\n시간: {now}\n실행: #{os.environ['GITHUB_RUN_NUMBER']} / 시도 {attempt}\n실패 단계: {', '.join(stages) or 'check-dart (상세 단계 확인 불가)'}\n"
+          if summaries:
+              heading += "진행: " + "; ".join(summaries) + "\n"
+          detail = "\n".join(f"• {reason[:550]}" for reason in reasons)
+          message = heading + "\n원인:\n" + detail + "\n\n실행 로그: " + url
+          if len(message) > 3800:
+              message = heading + "\n원인:\n" + detail[:max(0, 3650-len(heading)-len(url))] + "\n(나머지 원인은 실행 로그 참조)\n" + url
+          message = redact(message)
+          summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_file:
+              with open(summary_file, "a", encoding="utf-8") as handle:
+                  handle.write("### 실패 진단\n\n" + message.replace("<", "&lt;").replace(">", "&gt;") + "\n")
+          print("Failure diagnosis prepared. Failed steps:", stages or ["unknown"])
+          bot, chat = os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID")
+          if not bot or not chat:
+              raise SystemExit("Telegram failure notice not sent: missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID.")
+          for send_attempt in range(1, 4):
+              try:
+                  request = Request(f"https://api.telegram.org/bot{bot}/sendMessage",
+                                    data=urlencode({"chat_id": chat, "text": message}).encode())
+                  with urlopen(request, timeout=15) as response:
+                      payload = json.load(response)
+                  if payload.get("ok") is not True:
+                      raise SystemExit("Telegram failure notice rejected.")
+                  print("Detailed failure notification delivered.")
+                  break
+              except HTTPError as exc:
+                  if (exc.code == 429 or exc.code >= 500) and send_attempt < 3:
+                      time.sleep(3 * send_attempt)
+                      continue
+                  raise SystemExit(f"Telegram failure notice not sent: HTTP {exc.code}") from None
+              except Exception as exc:
+                  raise SystemExit(f"Telegram failure notice not sent: {type(exc).__name__}") from None
