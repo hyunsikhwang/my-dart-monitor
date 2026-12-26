@@ -45,7 +45,14 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
       - name: Regression tests (mocked APIs)
-        run: python -m unittest discover -s tests -v
+        run: |
+          if python -m unittest discover -s tests -v > "$RUNNER_TEMP/dart-regression.log" 2>&1; then
+            tail -n 4 "$RUNNER_TEMP/dart-regression.log"
+          else
+            sed 's/^/TEST_OUTPUT: /' "$RUNNER_TEMP/dart-regression.log"
+            echo "::error::REGRESSION_TEST_FAILED: mocked API tests failed; see regression step log."
+            exit 1
+          fi
       - name: Simulate a failure (manual test only)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.test_failure }}
         run: |
@@ -153,6 +160,8 @@ jobs:
                               raise
                           time.sleep(5)
                   for line in log.splitlines():
+                      if "TEST_OUTPUT: " in line:
+                          continue
                       if "DART_MONITOR_ERROR: " in line and not "echo " in line:
                           reasons.append(line.split("DART_MONITOR_ERROR: ", 1)[1])
                       elif "DART_MONITOR_SUMMARY: " in line:
