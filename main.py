@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import requests
 from bs4 import BeautifulSoup
+from urllib3.exceptions import MaxRetryError, NewConnectionError
 
 DART_API_KEY = os.environ.get("DART_API_KEY")
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY")
@@ -347,8 +348,21 @@ def send_telegram(message, markdown=True):
         try:
             response = requests.post(url, data=payload, timeout=REQUEST_TIMEOUT)
         except requests.exceptions.RequestException as exc:
-            # 응답 유실 시 이미 전송되었을 수 있으므로 무조건 재전송하지 않는다.
-            raise transport_error(stage, exc) from None
+            error = transport_error(stage, exc)
+            cause = exc.args[0] if exc.args else None
+            # 연결을 열지 못한 경우에만 재시도한다. 응답이 유실되면 이미 전송됐을 수 있다.
+            failed_to_connect = isinstance(exc, requests.exceptions.ConnectTimeout) or (
+                isinstance(exc, requests.exceptions.ConnectionError)
+                and isinstance(cause, MaxRetryError)
+                and isinstance(cause.reason, NewConnectionError)
+            )
+            if not failed_to_connect or attempt == MAX_ATTEMPTS:
+                raise MonitorError(stage, error.code,
+                                   f"{error.detail}; 시도 {attempt}/{MAX_ATTEMPTS}") from None
+            delay = 2 ** attempt + random.uniform(0, 1)
+            print(f"재시도 {attempt}/{MAX_ATTEMPTS}: {error} ({delay:.1f}초 후)", flush=True)
+            time.sleep(delay)
+            continue
         try:
             data = response.json()
         except ValueError:

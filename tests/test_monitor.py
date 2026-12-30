@@ -9,6 +9,8 @@ from unittest.mock import Mock, patch
 
 import pandas as pd
 import requests
+from urllib3.exceptions import MaxRetryError, NewConnectionError, ProtocolError
+
 import main
 
 
@@ -93,6 +95,28 @@ class DartRequests(unittest.TestCase):
 
 
 class Telegram(unittest.TestCase):
+    @patch("main.time.sleep")
+    @patch("main.requests.post")
+    def test_connection_establishment_failures_recover(self, post, sleep):
+        connection_error = requests.ConnectionError(MaxRetryError(
+            None, "/private bot URL", NewConnectionError(None, "Network is unreachable")
+        ))
+        post.side_effect = [connection_error, requests.ConnectTimeout(), reply({"ok": True})]
+
+        main.send_telegram("hello")
+
+        self.assertEqual(post.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    @patch("main.time.sleep")
+    @patch("main.requests.post", side_effect=requests.ConnectTimeout("private bot URL"))
+    def test_connection_retries_stop_and_hide_url(self, post, sleep):
+        with self.assertRaisesRegex(main.MonitorError, "CONNECT_TIMEOUT.*3/3") as error:
+            main.send_telegram("hello")
+        self.assertNotIn("private bot URL", str(error.exception))
+        self.assertEqual(post.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+
     @patch("main.requests.post")
     def test_verified_delivery_and_markdown_fallback(self, post):
         post.side_effect = [reply({"ok": False, "error_code": 400, "description": "can't parse entities"}, 400),
@@ -107,11 +131,18 @@ class Telegram(unittest.TestCase):
         with self.assertRaisesRegex(main.MonitorError, "Telegram 전송.*HTTP_403"):
             main.send_telegram("hello")
 
-    @patch("main.requests.post", side_effect=requests.ReadTimeout("private bot URL"))
+    @patch("main.requests.post")
     def test_ambiguous_delivery_no_immediate_duplicate(self, post):
-        with self.assertRaisesRegex(main.MonitorError, "READ_TIMEOUT"):
-            main.send_telegram("hello")
-        self.assertEqual(post.call_count, 1)
+        for error, code in (
+            (requests.ReadTimeout("private bot URL"), "READ_TIMEOUT"),
+            (requests.ConnectionError(ProtocolError("Connection aborted")), "CONNECTION_ERROR"),
+        ):
+            with self.subTest(code=code):
+                post.reset_mock()
+                post.side_effect = error
+                with self.assertRaisesRegex(main.MonitorError, code):
+                    main.send_telegram("hello")
+                post.assert_called_once()
 
 
 class MonitorState(unittest.TestCase):
@@ -124,7 +155,7 @@ class MonitorState(unittest.TestCase):
         self.companies.write_text("테스트기업\n다른기업\n", encoding="utf-8")
         corp = base / "corp.xml"
         corp.write_text("<result/>")
-        self.state.write_text("{}")
+        self.state.write_text("{}", encoding="utf-8")
         self.enterContext(patch.multiple(main, STATE_FILE=str(self.state), COMPANIES_FILE=str(self.companies),
                                          CORP_CODE_FILE=str(corp), EXCLUDED_REPORT_PATTERNS_FILE=str(base / "patterns")))
         self.enterContext(patch.dict(os.environ, {key:"test-secret" for key in
@@ -138,27 +169,27 @@ class MonitorState(unittest.TestCase):
         self.fetch.side_effect = [main.MonitorError("DART 공시 목록", "CONNECT_TIMEOUT", "timeout"),
                                   pd.DataFrame([row()])]
         self.assertEqual(main.main(), 1)
-        self.assertEqual(json.loads(self.state.read_text()), {"다른기업": "20261225000001"})
+        self.assertEqual(json.loads(self.state.read_text(encoding="utf-8")), {"다른기업": "20261225000001"})
 
     def test_transmission_failure_keeps_cursor_and_next_company_runs(self):
         self.fetch.side_effect = [pd.DataFrame([row(), row("20261225000002")]), pd.DataFrame([row()])]
         self.send.side_effect = [main.MonitorError("Telegram 전송", "HTTP_403", "blocked"), None]
         self.assertEqual(main.main(), 1)
-        self.assertEqual(json.loads(self.state.read_text()), {"다른기업": "20261225000001"})
+        self.assertEqual(json.loads(self.state.read_text(encoding="utf-8")), {"다른기업": "20261225000001"})
         self.assertEqual(self.analyze.call_count, 2)
 
     def test_ai_failure_raw_notification_and_nonzero_exit(self):
         self.fetch.side_effect = [pd.DataFrame([row()]), pd.DataFrame()]
         self.analyze.side_effect = main.MonitorError("OpenRouter AI 분석", "HTTP_402", "credits")
         self.assertEqual(main.main(), 1)
-        self.assertEqual(json.loads(self.state.read_text()), {"테스트기업": "20261225000001"})
+        self.assertEqual(json.loads(self.state.read_text(encoding="utf-8")), {"테스트기업": "20261225000001"})
         self.assertIn("AI 분석 미완료", self.send.call_args.args[0])
 
     def test_global_auth_error_stops_unnecessary_requests(self):
         self.fetch.side_effect = main.MonitorError("DART 공시 목록", "DART_010", "key", global_failure=True)
         self.assertEqual(main.main(), 1)
         self.assertEqual(self.fetch.call_count, 1)
-        self.assertEqual(json.loads(self.state.read_text()), {})
+        self.assertEqual(json.loads(self.state.read_text(encoding="utf-8")), {})
 
 
 if __name__ == "__main__":
