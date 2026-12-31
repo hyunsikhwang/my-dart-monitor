@@ -30,7 +30,7 @@ class DartRequests(unittest.TestCase):
         get.side_effect = [requests.ConnectTimeout("private-key"), reply({"status": "000", "list": [row()]})]
         self.assertEqual(len(main.get_recent_filings("12345678")), 1)
         self.assertEqual(get.call_count, 2)
-        self.assertEqual(get.call_args.kwargs["timeout"], (8, 25))
+        self.assertEqual([call.kwargs["timeout"] for call in get.call_args_list], [(8, 25), (15, 25)])
         self.assertEqual(sleep.call_count, 1)
 
     @patch("main.time.sleep")
@@ -41,6 +41,7 @@ class DartRequests(unittest.TestCase):
         self.assertNotIn("secret URL", str(err.exception))
         self.assertEqual(get.call_count, 3)
         self.assertEqual(sleep.call_count, 2)
+        self.assertEqual([call.kwargs["timeout"] for call in get.call_args_list], [(8, 25), (15, 25), (25, 25)])
 
     @patch("main.requests.get")
     def test_013_is_only_normal_empty_status(self, get):
@@ -165,11 +166,42 @@ class MonitorState(unittest.TestCase):
         self.analyze = self.enterContext(patch("main.analyze_content", return_value="analysis"))
         self.send = self.enterContext(patch("main.send_telegram"))
 
-    def test_company_lookup_failure_does_not_stop_next(self):
-        self.fetch.side_effect = [main.MonitorError("DART 공시 목록", "CONNECT_TIMEOUT", "timeout"),
-                                  pd.DataFrame([row()])]
+    @patch("main.time.sleep")
+    def test_company_lookup_failure_does_not_stop_next(self, sleep):
+        failure = main.MonitorError("DART 공시 목록", "CONNECT_TIMEOUT", "timeout")
+        self.fetch.side_effect = [failure, failure, pd.DataFrame([row()])]
         self.assertEqual(main.main(), 1)
         self.assertEqual(json.loads(self.state.read_text(encoding="utf-8")), {"다른기업": "20261225000001"})
+        sleep.assert_called_once_with(main.DART_RECOVERY_DELAY)
+
+    @patch("main.time.sleep")
+    def test_list_recovers_after_cooldown_and_checks_all_companies(self, sleep):
+        self.fetch.side_effect = [main.MonitorError("DART 공시 목록", "CONNECT_TIMEOUT", "timeout"),
+                                  pd.DataFrame([row()]), pd.DataFrame([row("20261225000002")])]
+        self.assertEqual(main.main(), 0)
+        self.assertEqual(json.loads(self.state.read_text(encoding="utf-8")),
+                         {"테스트기업": "20261225000001", "다른기업": "20261225000002"})
+        sleep.assert_called_once_with(main.DART_RECOVERY_DELAY)
+        self.assertEqual(self.send.call_count, 2)
+
+    @patch("main.time.sleep")
+    def test_persistent_dart_outage_never_advances_cursor_or_repeats_cooldown(self, sleep):
+        self.state.write_text(json.dumps({"테스트기업": "20261225000001"}), encoding="utf-8")
+        self.fetch.side_effect = main.MonitorError("DART 공시 목록", "CONNECT_TIMEOUT", "timeout")
+        self.assertEqual(main.main(), 1)
+        self.assertEqual(json.loads(self.state.read_text(encoding="utf-8")), {"테스트기업": "20261225000001"})
+        self.assertEqual(self.fetch.call_count, 3)
+        sleep.assert_called_once_with(main.DART_RECOVERY_DELAY)
+        self.send.assert_not_called()
+
+    @patch("main.time.sleep")
+    def test_http_rate_limit_never_triggers_cooldown(self, sleep):
+        self.fetch.side_effect = main.MonitorError("DART 공시 목록", "HTTP_429", "rate limit",
+                                                  retryable=True, global_failure=True)
+        self.assertEqual(main.main(), 1)
+        self.fetch.assert_called_once()
+        sleep.assert_not_called()
+        self.send.assert_not_called()
 
     def test_transmission_failure_keeps_cursor_and_next_company_runs(self):
         self.fetch.side_effect = [pd.DataFrame([row(), row("20261225000002")]), pd.DataFrame([row()])]

@@ -29,6 +29,10 @@ EXCLUDED_REPORT_PATTERNS_FILE = os.path.join(DATA_DIR, "excluded_report_patterns
 DART_BASE = "https://opendart.fss.or.kr/api/"
 REQUEST_TIMEOUT = (8, 25)
 MAX_ATTEMPTS = 3
+# Extend only DART GET connection timeouts; Telegram POST behavior is unchanged.
+DART_CONNECT_TIMEOUTS = (8, 15, 25)
+DART_RECOVERY_DELAY = 45
+DART_RECOVERY_CODES = {"CONNECT_TIMEOUT", "READ_TIMEOUT", "CONNECTION_ERROR", "TLS_ERROR", "HTTP_500", "HTTP_502", "HTTP_503", "HTTP_504", "DART_800", "DART_900"}
 DART_STATUS = {
     "010": "등록되지 않은 인증키", "011": "사용 중지된 인증키",
     "012": "접근 불가 IP", "013": "조회 데이터 없음", "014": "파일 없음",
@@ -99,7 +103,7 @@ def dart_call(endpoint, params, parser, stage):
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
             response = requests.get(DART_BASE + endpoint, params={**params, "crtfc_key": DART_API_KEY},
-                                    timeout=REQUEST_TIMEOUT)
+                                    timeout=(DART_CONNECT_TIMEOUTS[attempt - 1], REQUEST_TIMEOUT[1]))
             ensure_http(response, stage)
             return parser(response)
         except requests.exceptions.RequestException as exc:
@@ -109,7 +113,7 @@ def dart_call(endpoint, params, parser, stage):
         if not error.retryable or attempt == MAX_ATTEMPTS:
             raise MonitorError(error.stage, error.code,
                                f"{error.detail}; 시도 {attempt}/{MAX_ATTEMPTS}",
-                               global_failure=error.global_failure) from None
+                               retryable=error.retryable, global_failure=error.global_failure) from None
         delay = 2 ** attempt + random.uniform(0, 1)
         print(f"재시도 {attempt}/{MAX_ATTEMPTS}: {error} ({delay:.1f}초 후)", flush=True)
         time.sleep(delay)
@@ -425,6 +429,9 @@ def main():
         raise MonitorError("관심 기업", "EMPTY_COMPANIES", "기업 목록이 비어 있음")
     excluded_patterns = load_excluded_report_patterns(EXCLUDED_REPORT_PATTERNS_FILE)
     errors, checked, consecutive_list_failures = [], 0, 0
+    # One cooldown/recovery probe per run, before the circuit breaker can skip companies.
+    # The cursor is untouched until the company list has actually been fetched.
+    recovery_used = False
     try:
         for corp_name in companies:
             print(f"[{corp_name}] 검색 시작...", flush=True)
@@ -432,7 +439,16 @@ def main():
                 code = get_corp_code_from_file(corp_name)
                 if not code:
                     raise MonitorError("DART 고유번호 조회", "CORP_CODE_NOT_FOUND", "회사명/상장 코드 확인 필요")
-                df = get_recent_filings(code)
+                try:
+                    df = get_recent_filings(code)
+                except MonitorError as exc:
+                    if recovery_used or exc.code not in DART_RECOVERY_CODES:
+                        raise
+                    recovery_used = True
+                    print(f"DART 일시 장애 복구 대기: {corp_name} | {exc}; {DART_RECOVERY_DELAY}초 후 재조회", flush=True)
+                    time.sleep(DART_RECOVERY_DELAY)
+                    df = get_recent_filings(code)
+                    print(f"DART 조회 복구 완료: {corp_name}", flush=True)
                 consecutive_list_failures = 0
             except Exception as exc:
                 report_error(errors, corp_name, exc)
